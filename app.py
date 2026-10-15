@@ -211,9 +211,10 @@ st.divider()
 # ---------------------------------------------------------
 # Tabs
 # ---------------------------------------------------------
-tab_cohort, tab_supernet, tab_b3, tab_b1, tab_b2, tab_slides = st.tabs([
+tab_cohort, tab_supernet, tab_stream, tab_b3, tab_b1, tab_b2, tab_slides = st.tabs([
     "Cohort Summary",
     "SuperNet Consensus",
+    "Real-Time Streaming",
     "Multimodal Analysis (Branch 3)",
     "Cellular-Tissue (Branch 1)",
     "Neighborhood Attention (Branch 2)",
@@ -353,7 +354,131 @@ with tab_supernet:
         st.warning(f"No SuperNet consensus data found for {selected_patient}.")
 
 # ---------------------------------------------------------
-# Tab 3: Multimodal Analysis (Branch 3)
+# Tab 3: Real-Time Streaming (Kafka)
+# ---------------------------------------------------------
+with tab_stream:
+    st.subheader(f"Real-Time Kafka Event Streaming Monitor: {selected_patient}")
+
+    # Check live Kafka status
+    from src.streaming.kafka_config import KafkaStreamConfig, is_kafka_available
+    kafka_online = is_kafka_available()
+
+    col_k1, col_k2, col_k3 = st.columns(3)
+    with col_k1:
+        st.metric(
+            "Kafka Broker Status",
+            "Online (Port 9092)" if kafka_online else "In-Memory Simulation",
+            delta="Connected" if kafka_online else "Fallback Active",
+            delta_color="normal" if kafka_online else "off",
+        )
+    with col_k2:
+        st.metric("Kafka-UI Dashboard", "Port 8080", help="Web UI for Kafka cluster & topic monitoring")
+    with col_k3:
+        st.metric("Streaming Topics", "4 Active", help="wsi-slide-events, branch-inference-jobs, branch-predictions, supernet-consensus-events")
+
+    st.write("---")
+
+    # Interactive trigger button
+    col_btn1, col_btn2 = st.columns([1, 3])
+    with col_btn1:
+        start_stream = st.button("Simulate Live Slide Ingestion", use_container_width=True)
+    with col_btn2:
+        st.caption("Emits WSI slide scan events through Kafka Producer -> Branch Workers -> Live SuperNet Consensus.")
+
+    # Load live streaming state if available
+    live_state_path = PROJECT_ROOT / "output" / "final_fusion_predictions" / "streaming_live_consensus.json"
+    live_state = {}
+    if live_state_path.exists():
+        try:
+            with open(live_state_path, "r") as f:
+                live_state = json.load(f)
+        except Exception:
+            pass
+
+    if start_stream:
+        with st.spinner(f"Streaming slides for {selected_patient}..."):
+            from src.streaming.slide_producer import SlideIngestionProducer
+            from src.streaming.branch_consumer import BranchInferenceConsumer
+            from src.streaming.supernet_consumer import SuperNetStreamingAggregator
+
+            prod = SlideIngestionProducer(project_root=PROJECT_ROOT)
+            b_worker = BranchInferenceConsumer(project_root=PROJECT_ROOT)
+            sn_worker = SuperNetStreamingAggregator(project_root=PROJECT_ROOT)
+
+            # Stream slides
+            slides = prod.get_patient_slides(selected_patient)
+            prog_bar = st.progress(0, text="Starting slide ingestion...")
+            for idx, sid in enumerate(slides):
+                prod.publish_slide_event(sid, selected_patient, idx)
+                b_worker.poll_and_process(max_records=5, timeout_ms=200)
+                sn_worker.poll_and_process(max_records=5, timeout_ms=200)
+                prog_bar.progress((idx + 1) / len(slides), text=f"Processed {sid} ({idx+1}/5 nodes)")
+                time.sleep(0.3)
+
+            prod.close()
+            b_worker.close()
+            sn_worker.close()
+            st.success(f"Successfully streamed all 5 lymph node slides for {selected_patient}!")
+            # Reload live state
+            if live_state_path.exists():
+                with open(live_state_path, "r") as f:
+                    live_state = json.load(f)
+
+    # Render live status for selected patient
+    pat_live = live_state.get("patients", {}).get(selected_patient, {})
+    if pat_live:
+        c_stat1, c_stat2, c_stat3 = st.columns(3)
+        with c_stat1:
+            st.metric("Nodes Streamed", f"{pat_live.get('nodes_received', 0)}/5")
+            st.progress(pat_live.get("progress_percent", 100.0) / 100.0)
+        with c_stat2:
+            st.metric("Live Consensus pN-Stage", pat_live.get("consensus_stage", "N/A"))
+            st.markdown(get_stage_bubble(pat_live.get("consensus_stage", "N/A")), unsafe_allow_html=True)
+        with c_stat3:
+            st.metric("Consensus Confidence", f"{pat_live.get('confidence', 0.0)*100:.1f}%")
+
+        # Live entropy weights chart
+        col_w, col_evts = st.columns(2)
+        with col_w:
+            weights = pat_live.get("entropy_weights", {})
+            st.write("**Real-Time Shannon Entropy Certainty Weights**")
+            fig_w = go.Figure(go.Bar(
+                x=["Cellular (B1)", "SNA Graph (B2)", "Multimodal (B3)"],
+                y=[weights.get("branch1", 0.33), weights.get("branch2", 0.34), weights.get("branch3", 0.33)],
+                marker_color=["#3B82F6", "#8B5CF6", "#10B981"],
+                text=[f"{v*100:.1f}%" for v in [weights.get("branch1", 0.33), weights.get("branch2", 0.34), weights.get("branch3", 0.33)]],
+                textposition="auto",
+            ))
+            fig_w.update_layout(
+                yaxis_title="Normalized Weight",
+                yaxis=dict(range=[0, 1.0]),
+                height=300,
+                margin=dict(l=30, r=20, t=30, b=30),
+            )
+            st.plotly_chart(fig_w, use_container_width=True)
+
+        with col_evts:
+            st.write("**Recent Kafka Streaming Event Feed**")
+            events = live_state.get("recent_events", [])
+            if events:
+                df_evts = pd.DataFrame([
+                    {
+                        "Patient": e.get("patient_id"),
+                        "Slide": e.get("slide_id"),
+                        "Nodes": f"{e.get('nodes_received')}/5",
+                        "Consensus": e.get("consensus_stage"),
+                        "Conf": f"{e.get('confidence', 0)*100:.1f}%",
+                    }
+                    for e in reversed(events[-6:])
+                ])
+                st.dataframe(df_evts, hide_index=True, use_container_width=True)
+            else:
+                st.info("No events logged yet.")
+    else:
+        st.info(f"No streaming session recorded for {selected_patient}. Click 'Simulate Live Slide Ingestion' above to stream this patient's slides in real time.")
+
+# ---------------------------------------------------------
+# Tab 4: Multimodal Analysis (Branch 3)
 # ---------------------------------------------------------
 with tab_b3:
     st.subheader(f"Multimodal PathDL + ClinicalML: {selected_patient}")
