@@ -164,16 +164,28 @@ class SuperNetStreamingAggregator:
         return consensus_event
 
     def _persist_live_state(self):
-        """Writes current live patient states to disk for Streamlit dashboard ingestion."""
+        """Writes current live patient states to disk for Streamlit dashboard ingestion (merging with existing state)."""
         try:
+            existing_patients = {}
+            existing_events = []
+            if self.live_output_path.exists():
+                try:
+                    with open(self.live_output_path, "r") as f:
+                        prev = json.load(f)
+                        existing_patients = prev.get("patients", {})
+                        existing_events = prev.get("recent_events", [])
+                except Exception:
+                    pass
+
+            for pid, pdata in self.patient_buffers.items():
+                if "consensus" in pdata:
+                    existing_patients[pid] = pdata["consensus"]
+
+            combined_events = (existing_events + self.live_events_log)[-20:]
             state = {
                 "timestamp": time.time(),
-                "patients": {
-                    pid: pdata["consensus"]
-                    for pid, pdata in self.patient_buffers.items()
-                    if "consensus" in pdata
-                },
-                "recent_events": self.live_events_log[-20:],
+                "patients": existing_patients,
+                "recent_events": combined_events,
             }
             with open(self.live_output_path, "w") as f:
                 json.dump(state, f, indent=2)
